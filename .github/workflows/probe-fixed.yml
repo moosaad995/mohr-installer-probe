@@ -1,0 +1,155 @@
+name: Installer probe (v2, log append fixed)
+
+# Builds a dummy-payload NSIS installer with the same shape as the Payroll HR
+# per-user installer, installs it silently on a clean Windows runner, verifies
+# every artefact, runs the payload, uninstalls it, and prints install.log.
+# No product code, no secrets, nothing from the payroll repository.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Build, install, verify, uninstall
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Create the dummy payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path payload/ui, payload/server/python | Out-Null
+          Set-Content -Path payload/VERSION.txt -Value "1.0.0-probe" -Encoding utf8
+          Set-Content -Path payload/ui/PayrollHR.exe -Value "dummy placeholder, not an executable" -Encoding utf8
+          Set-Content -Path payload/server/run.cmd -Value "@echo off`r`necho mohr probe payload running`r`nexit /b 0" -Encoding ascii
+          Set-Content -Path payload/server/python/python.exe -Value "dummy placeholder, not an executable" -Encoding utf8
+          Get-ChildItem -Recurse payload | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: WSH availability (the real installer builds shortcuts through WScript.Shell)
+        shell: pwsh
+        run: |
+          try {
+            $shell = New-Object -ComObject WScript.Shell
+            $p = Join-Path $env:TEMP 'wsh-probe.lnk'
+            $s = $shell.CreateShortcut($p)
+            $s.TargetPath = "$env:WINDIR\notepad.exe"
+            $s.Save()
+            "PASS WSH available, .lnk written: $(Test-Path $p)"
+          } catch {
+            "FAIL WSH unavailable: $($_.Exception.Message)"
+          }
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) { throw "makensis not found after install" }
+          "PASS makensis present: $nsis"
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /V4 probe-fixed.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          "PASS installer built"
+          Get-Item probe2-setup.exe | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Run the installer silently
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\probe2-setup.exe -ArgumentList '/S' -Wait -PassThru
+          "installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { "FAIL installer exit code $($p.ExitCode)" } else { "PASS installer exit code 0" }
+
+      - name: Verify the install
+        shell: pwsh
+        run: |
+          $inst = Join-Path $env:LOCALAPPDATA 'Programs\Payroll HR Probe'
+          $reg  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PayrollHRProbe'
+          $checks = [ordered]@{
+            'install root exists'              = Test-Path $inst
+            'ui\PayrollHR.exe'                 = Test-Path (Join-Path $inst 'ui\PayrollHR.exe')
+            'server\run.cmd'                   = Test-Path (Join-Path $inst 'server\run.cmd')
+            'server\python\python.exe'         = Test-Path (Join-Path $inst 'server\python\python.exe')
+            'VERSION.txt'                      = Test-Path (Join-Path $inst 'VERSION.txt')
+            'desktop shortcut'                 = Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Payroll HR Probe.lnk')
+            'start menu shortcut'              = Test-Path (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Payroll HR Probe.lnk')
+            'uninstall registry entry'         = Test-Path $reg
+            'uninstaller file'                 = Test-Path (Join-Path $inst 'PayrollHRProbeUninstall.exe')
+          }
+          foreach ($k in $checks.Keys) {
+            if ($checks[$k]) { "PASS $k" } else { "FAIL $k" }
+          }
+          if (Test-Path $reg) {
+            "--- registry values ---"
+            Get-ItemProperty $reg | Format-List DisplayName, DisplayVersion, Publisher, InstallLocation, UninstallString, QuietUninstallString
+          }
+          "--- installed tree ---"
+          if (Test-Path $inst) { Get-ChildItem -Recurse $inst | Select-Object FullName, Length | Format-Table -AutoSize }
+
+      - name: Run the payload
+        shell: pwsh
+        run: |
+          $inst = Join-Path $env:LOCALAPPDATA 'Programs\Payroll HR Probe'
+          "--- server\run.cmd ---"
+          & cmd /c "`"$inst\server\run.cmd`""
+          "run.cmd exit code: $LASTEXITCODE"
+          "--- ui\PayrollHR.exe (dummy file, expected to fail to start) ---"
+          try {
+            $p = Start-Process -FilePath (Join-Path $inst 'ui\PayrollHR.exe') -Wait -PassThru -ErrorAction Stop
+            "exe exit code: $($p.ExitCode)"
+          } catch {
+            "exe could not start: $($_.Exception.Message)"
+          }
+
+      - name: Uninstall silently
+        shell: pwsh
+        run: |
+          $inst = Join-Path $env:LOCALAPPDATA 'Programs\Payroll HR Probe'
+          $reg  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PayrollHRProbe'
+          $p = Start-Process -FilePath (Join-Path $inst 'PayrollHRProbeUninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          "uninstaller exit code: $($p.ExitCode)"
+          Start-Sleep -Seconds 3
+          if (-not (Test-Path $inst)) { "PASS install root removed" } else { "FAIL install root still present" }
+          if (-not (Test-Path $reg)) { "PASS registry entry removed" } else { "FAIL registry entry still present" }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Payroll HR Probe.lnk'))) { "PASS desktop shortcut removed" } else { "FAIL desktop shortcut still present" }
+
+      - name: Print install.log
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in @("$env:TEMP\mohr-probe2-install.log", "$env:TEMP\mohr-probe2-uninstall.log")) {
+            "===== $f ====="
+            if (Test-Path $f) { Get-Content $f | ForEach-Object { $_.TrimEnd() } } else { "MISSING: $f" }
+          }
+
+      - name: Collect the logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
+          foreach ($f in @('mohr-probe2-install.log', 'mohr-probe2-uninstall.log')) {
+            $src = Join-Path $env:TEMP $f
+            if (Test-Path $src) { Copy-Item $src (Join-Path 'logs' $f) } else { Set-Content (Join-Path 'logs' $f) "MISSING: $src" }
+          }
+          Get-ChildItem logs | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload the logs and the installer
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe2-logs
+          path: |
+            logs/**
+            probe2-setup.exe
+          if-no-files-found: warn
+          retention-days: 7
