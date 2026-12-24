@@ -27,6 +27,7 @@ Var FAILS
 
 !macro LOGI line
   FileOpen $0 "${LOGFILE}" a
+  FileSeek $0 0 END
   FileWrite $0 "${line}$\r$\n"
   FileClose $0
   DetailPrint "${line}"
@@ -34,6 +35,7 @@ Var FAILS
 
 !macro LOGU line
   FileOpen $0 "${UNLOGFILE}" a
+  FileSeek $0 0 END
   FileWrite $0 "${line}$\r$\n"
   FileClose $0
   DetailPrint "${line}"
